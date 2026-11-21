@@ -30,7 +30,7 @@ docs: |-
   No requiere payload en el cuerpo. Los identificadores de sucursal, grupo y participante se transmiten en la URL.
   
   ## ⚙️ Reglas de Negocio
-  1. Si el participante posee cuotas ya pagadas o con pagos parciales, estas se conservan íntegramente. Las cuotas pendientes no pagadas se regeneran respetando la secuencia del cronograma.
+  1. Si el participante posee cuotas ya pagadas o con pagos parciales, estas se conservan íntegramente. Las cuotas pendientes sin abonos (y sus renglones en recibos en borrador) se reemplazan sin duplicarse, respetando el ciclo de la fecha base del participante o del grupo (si la fecha base es posterior a la última cuota pagada, la próxima cuota pendiente inicia exactamente en esa fecha).
   2. Al culminar la generación, actualiza de inmediato el indicador de morosidad (`is_overdue`) del participante evaluando las fechas de vencimiento generadas.
   
   ## 📥 Respuestas (Responses)
@@ -43,7 +43,8 @@ docs: |-
       "group_id": 1,
       "participants": 1,
       "installments": 24,
-      "generated": 24
+      "generated": 24,
+      "preserved": 0
     }
   }
   ```

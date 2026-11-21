@@ -52,6 +52,8 @@ docs: |-
         "is_awarded": false,
         "awarded_at": null,
         "benefit_metadata": null,
+        "frequency_base_date": null,
+        "group_frequency_base_date": "2025-06-30",
         "installment_amount": 57.73,
         "installment_count": 22
       },

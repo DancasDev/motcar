@@ -17,7 +17,7 @@ use App\Models\Finance\ContractTypeModel;
  * - Crear: valida campos, inyecta branch_id y san_group_id, valida unicidad de position y capacidad del grupo.
  * - Actualizar: revalida position, capacidad si se reactivan cupos, y pertenencia a sucursal y grupo.
  * - Leer: registros planos mediante SanParticipantSchema filtrados por branch_id y san_group_id.
- * - Eliminar/Restaurar: soft-delete con scoping y sincronización atómica de participant_count.
+ * - Eliminar: soft-delete o borrado físico con scoping, baja en cascada de cuentas por cobrar asociadas (`acc_receivable`, `origin_type = '0'`) y sincronización atómica de participant_count.
  */
 class Home extends BaseController {
     use CrudTraits;
@@ -190,14 +190,75 @@ class Home extends BaseController {
             return $group;
         }
 
+        $deletedIds = [];
+
         $this->setCallback('itemAfterValidation', function () use ($branchId, $groupId): void {
             $this->model->where($this->getDirectRelationCriteria($branchId, $groupId));
         });
 
-        $this->setCallback('after', function (array $response) use ($groupId): void {
-            if (($response['affected'] ?? 0) > 0) {
-                $this->syncParticipantCount((int) $groupId);
+        $this->setCallback('itemSuccess', function (int|string $itemId) use (&$deletedIds): void {
+            $deletedIds[] = $itemId;
+        });
+
+        $this->setCallback('after', function (array $response, array $actionConfig) use ($branchId, $groupId, &$deletedIds) {
+            if (empty($deletedIds)) {
+                return;
             }
+
+            if (!empty($actionConfig['inTrash'])) {
+                $linkedReceipt = $this->model->db->table('acc_receipt_item ri')
+                    ->select('ri.id')
+                    ->join('acc_receivable r', 'r.id = ri.receivable_id', 'inner')
+                    ->where('r.branch_id', $branchId)
+                    ->where('r.origin_type', '0')
+                    ->whereIn('r.origin_id', $deletedIds)
+                    ->limit(1)
+                    ->get()
+                    ->getRowArray();
+
+                if ($linkedReceipt) {
+                    return $this->fail(
+                        'No se puede eliminar permanentemente el participante porque posee cuentas por cobrar vinculadas a recibos.',
+                        409,
+                        'PARTICIPANT_HAS_RECEIPTS'
+                    );
+                }
+
+                $this->model->db->table('acc_receivable')
+                    ->where('branch_id', $branchId)
+                    ->where('origin_type', '0')
+                    ->whereIn('origin_id', $deletedIds)
+                    ->delete();
+            } else {
+                $draftItems = $this->model->db->table('acc_receipt_item ri')
+                    ->select('ri.id')
+                    ->join('acc_receipt rc', 'rc.id = ri.receipt_id', 'inner')
+                    ->join('acc_receivable r', 'r.id = ri.receivable_id', 'inner')
+                    ->where('r.branch_id', $branchId)
+                    ->where('r.origin_type', '0')
+                    ->whereIn('r.origin_id', $deletedIds)
+                    ->where('rc.status', '0')
+                    ->where('rc.deleted_at IS NULL')
+                    ->where('ri.deleted_at IS NULL')
+                    ->get()
+                    ->getResultArray();
+
+                $draftItemIds = array_column($draftItems, 'id');
+                if (!empty($draftItemIds)) {
+                    $this->model->db->table('acc_receipt_item')
+                        ->whereIn('id', $draftItemIds)
+                        ->update(['deleted_at' => $actionConfig['timestamp']]);
+                }
+
+                $this->model->db->table('acc_receivable')
+                    ->where('branch_id', $branchId)
+                    ->where('origin_type', '0')
+                    ->whereIn('origin_id', $deletedIds)
+                    ->where('deleted_at IS NULL')
+                    ->update(['deleted_at' => $actionConfig['timestamp']]);
+            }
+
+            $this->syncParticipantCount((int) $groupId);
         });
 
         return $this->baseDelete($id);
@@ -375,7 +436,7 @@ class Home extends BaseController {
     }
 
     private function syncParticipantCount(int $groupId): void {
-        db_connect()->query(
+        $this->model->db->query(
             "UPDATE fnc_san_group 
              SET participant_count = (
                  SELECT COUNT(*) 

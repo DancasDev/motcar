@@ -59,6 +59,7 @@ class SanGroup {
         $now       = date('Y-m-d H:i:s');
         $toInsert  = [];
         $unpaidIdsToDelete = [];
+        $totalPreserved    = 0;
 
         // Consultar todas las cuotas existentes para los participantes del grupo en una sola consulta (Zero N+1)
         $participantIds = array_map(fn($p) => (int) $p['id'], $participants);
@@ -97,17 +98,19 @@ class SanGroup {
                 }
             }
 
-            // Deducir el número ordinal máximo de cuotas preservadas y la última fecha de vencimiento
+            // Deducir los números ordinales preservados, el máximo y la última fecha de vencimiento
+            $keptNumbers = [];
             $maxExisting = 0;
             $lastDueDate = null;
 
             foreach ($keptCuotas as $k => $row) {
-                $num = null;
                 if (preg_match('/(?:cuota|partida|#)\s*#?(\d+)/i', $row['description'], $matches)) {
                     $num = (int) $matches[1];
                 } else {
                     $num = $k + 1;
                 }
+
+                $keptNumbers[$num] = true;
 
                 if ($num > $maxExisting) {
                     $maxExisting = $num;
@@ -118,18 +121,29 @@ class SanGroup {
                 }
             }
 
-            // Ancla de fecha
-            if ($maxExisting === 0) {
-                $anchorDate = !empty($userBaseDate) ? $userBaseDate : date('Y-m-d');
-            } else {
-                $anchorDate = (!empty($p['frequency_base_date']) && strcmp($p['frequency_base_date'], $lastDueDate) > 0)
-                    ? $p['frequency_base_date']
-                    : $lastDueDate;
-            }
+            $totalPreserved += count($keptCuotas);
 
-            for ($i = $maxExisting + 1; $i <= $installmentCount; $i++) {
-                $step    = ($maxExisting === 0) ? ($i - 1) : ($i - $maxExisting);
-                $dueDate = $this->calculateDueDate($anchorDate, $frequencyCode, $step);
+            // Ancla de fecha: preserva el ciclo original o arranca exactamente en frequency_base_date si es posterior a la última pagada
+            $useFutureAnchor = ($maxExisting > 0 && !empty($userBaseDate) && $lastDueDate !== null && strcmp($userBaseDate, $lastDueDate) > 0);
+
+            for ($i = 1; $i <= $installmentCount; $i++) {
+                if (isset($keptNumbers[$i])) {
+                    continue;
+                }
+
+                if ($maxExisting === 0) {
+                    $dueDate = $this->calculateDueDate(
+                        !empty($userBaseDate) ? $userBaseDate : date('Y-m-d'),
+                        $frequencyCode,
+                        $i - 1
+                    );
+                } elseif ($useFutureAnchor && $i > $maxExisting) {
+                    $dueDate = $this->calculateDueDate($userBaseDate, $frequencyCode, $i - $maxExisting - 1);
+                } elseif (!empty($userBaseDate)) {
+                    $dueDate = $this->calculateDueDate($userBaseDate, $frequencyCode, $i - 1);
+                } else {
+                    $dueDate = $this->calculateDueDate($lastDueDate, $frequencyCode, max(1, $i - $maxExisting));
+                }
 
                 $desc = str_replace(
                     ['{installment_number}', '{total_installments}', '{group_name}', '{reference}'],
@@ -158,6 +172,23 @@ class SanGroup {
         $this->db->transStart();
 
         if (!empty($unpaidIdsToDelete)) {
+            $draftItems = $this->db->table('acc_receipt_item ri')
+                ->select('ri.id')
+                ->join('acc_receipt rc', 'rc.id = ri.receipt_id', 'inner')
+                ->whereIn('ri.receivable_id', $unpaidIdsToDelete)
+                ->where('rc.status', '0')
+                ->where('rc.deleted_at IS NULL')
+                ->where('ri.deleted_at IS NULL')
+                ->get()
+                ->getResultArray();
+
+            $draftItemIds = array_column($draftItems, 'id');
+            if (!empty($draftItemIds)) {
+                $this->db->table('acc_receipt_item')
+                    ->whereIn('id', $draftItemIds)
+                    ->update(['deleted_at' => $now]);
+            }
+
             $this->db->table('acc_receivable')
                 ->whereIn('id', $unpaidIdsToDelete)
                 ->update(['deleted_at' => $now]);
@@ -183,6 +214,7 @@ class SanGroup {
                 'participants' => count($participants),
                 'installments' => $group['installment_count'],
                 'generated'    => $inserted,
+                'preserved'    => $totalPreserved,
             ],
         ];
     }

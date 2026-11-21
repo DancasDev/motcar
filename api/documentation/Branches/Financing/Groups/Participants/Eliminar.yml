@@ -43,9 +43,9 @@ docs: |-
   ```
   
   ## ⚙️ Reglas de Negocio
-  1. **Soft delete:** registra `deleted_at`; el participante deja de listarse en consultas regulares del grupo.
+  1. **Soft delete y baja en cascada:** registra `deleted_at` sobre el participante y da de baja en cascada todas sus cuentas por cobrar asociadas (pagadas, abonadas, pendientes y anuladas), además de limpiar los renglones vinculados en recibos en estado borrador para evitar deudas huérfanas o duplicadas si el cliente vuelve a inscribirse.
   2. Al eliminar registros exitosamente, recalcula de inmediato el conteo de suscriptores activos (`participant_count`) en el grupo SAM.
-  3. **Eliminación permanente:** con `In-Trash: true` el borrado es físico, condicionado a que no existan cuotas o transacciones contables asociadas.
+  3. **Eliminación permanente:** con `In-Trash: true` el borrado del participante y sus cuentas por cobrar es físico, rechazándose con `409 PARTICIPANT_HAS_RECEIPTS` si existen cuentas por cobrar vinculadas a recibos.
   4. **Eliminación masiva:** se deduce por la ausencia de id en la URL; cada ítem debe incluir su `id`.
   
   ## 📥 Respuestas (Responses)
@@ -103,5 +103,16 @@ docs: |-
     ],
     "limit": 100,
     "affected": 1
+  }
+  ```
+
+  **❌ 409 Participante con Recibos Asociados (`In-Trash: true`)**
+  ```JSON
+  {
+    "status": 409,
+    "error": "PARTICIPANT_HAS_RECEIPTS",
+    "messages": {
+      "error": "No se puede eliminar permanentemente el participante porque posee cuentas por cobrar vinculadas a recibos."
+    }
   }
   ```

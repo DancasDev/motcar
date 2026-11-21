@@ -2,9 +2,16 @@
 import { ref, computed, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 import { useBranchesStore } from '@/modules/branches/stores/branches.store'
-import { fetchParticipantStatement, generateParticipantReceivables } from '../api/financing.api'
+import { usePermission } from '@/composables/usePermission'
+import {
+  fetchParticipantStatement,
+  generateParticipantReceivables,
+  updateParticipant
+} from '../api/financing.api'
+import { updateAccountReceivable } from '@/modules/accounting/api/accounting.api'
 import type { ParticipantStatement, StatementInstallment } from '../types'
 import { money } from '@/utils/format'
+import AppModal from '@/components/common/AppModal.vue'
 
 interface Props {
   modelValue: boolean
@@ -21,6 +28,7 @@ const emit = defineEmits<{
 
 const { smAndDown } = useDisplay()
 const branchesStore = useBranchesStore()
+const { can } = usePermission()
 
 const isOpen = computed({
   get: () => props.modelValue,
@@ -30,30 +38,97 @@ const isOpen = computed({
 const isLoading = ref(false)
 const isGenerating = ref(false)
 const isRefreshing = ref(false)
+const recalculateDialogOpen = ref(false)
+const recalculateBaseDate = ref<string | null>('')
+const editDueDateDialogOpen = ref(false)
+const editingInstallment = ref<StatementInstallment | null>(null)
+const editingDueDate = ref<string | null>('')
+const isSavingDueDate = ref(false)
 const statement = ref<ParticipantStatement | null>(null)
 const errorMsg = ref<string | null>(null)
 
-const feedbackSnackbar = ref({
+const feedbackSnackbar = ref<{
+  show: boolean
+  text: string
+  color: 'success' | 'error' | 'warning'
+}>({
   show: false,
   text: '',
   color: 'success'
 })
 
-const headers = [
-  { title: 'Descripción', key: 'description', align: 'start' as const },
-  { title: 'Vencimiento', key: 'due_date', align: 'center' as const, width: '130px' },
-  { title: 'Monto', key: 'total_amount', align: 'end' as const, width: '100px' },
-  { title: 'Abonado', key: 'paid_amount', align: 'end' as const, width: '100px' },
-  { title: 'Saldo', key: 'pending_amount', align: 'end' as const, width: '100px' },
-  { title: 'Estado', key: 'status', align: 'center' as const, width: '110px' }
-]
+const activeScope = computed(() =>
+  branchesStore.activeBranchId ? String(branchesStore.activeBranchId) : undefined
+)
 
 const effectiveGroupId = computed(() => props.groupId || statement.value?.participant?.group_id)
 
+const hasGeneratedInstallments = computed(() => {
+  return (statement.value?.installments?.length ?? 0) > 0
+})
+
 const canGenerateQuotes = computed(() => {
   if (!statement.value?.participant) return false
-  return String(statement.value.participant.status) === '1'
+  if (String(statement.value.participant.status) !== '1') return false
+  return can('fnc_san_participants', 'create', activeScope.value)
 })
+
+const canEditBaseDate = computed(() => {
+  return can('fnc_san_participants', 'update', activeScope.value)
+})
+
+const canEditInstallmentDate = computed(() => {
+  return can('acc_receivables', 'update', activeScope.value)
+})
+
+function canAdjustInstallment(item: StatementInstallment): boolean {
+  return (
+    canEditInstallmentDate.value &&
+    String(item.status) === '0' &&
+    Number(item.paid_amount || 0) === 0
+  )
+}
+
+const headers = computed(() => {
+  const base: Array<{
+    title: string
+    key: string
+    align: 'start' | 'center' | 'end'
+    width?: string
+    sortable?: boolean
+  }> = [
+    { title: 'Descripción', key: 'description', align: 'start' },
+    { title: 'Vencimiento', key: 'due_date', align: 'center', width: '130px' },
+    { title: 'Monto', key: 'total_amount', align: 'end', width: '100px' },
+    { title: 'Abonado', key: 'paid_amount', align: 'end', width: '100px' },
+    { title: 'Saldo', key: 'pending_amount', align: 'end', width: '100px' },
+    { title: 'Estado', key: 'status', align: 'center', width: '110px' }
+  ]
+  if (canEditInstallmentDate.value) {
+    base.push({ title: 'Acciones', key: 'actions', align: 'end', sortable: false, width: '72px' })
+  }
+  return base
+})
+
+const recalculateBaseDateHint = computed(() => {
+  const groupBase = statement.value?.participant?.group_frequency_base_date
+    ? String(statement.value.participant.group_frequency_base_date).substring(0, 10)
+    : 'N/A'
+  return `Opcional. Déjalo vacío para heredar la fecha del grupo (${groupBase})`
+})
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  const errorObj = err as {
+    response?: { data?: { message?: string; error?: string; messages?: { error?: string } | Record<string, string> } }
+  }
+  const data = errorObj?.response?.data
+  if (data?.messages && typeof data.messages === 'object') {
+    if ('error' in data.messages && data.messages.error) return String(data.messages.error)
+    const first = Object.values(data.messages).find(Boolean)
+    if (first) return String(first)
+  }
+  return data?.message || data?.error || (err instanceof Error ? err.message : fallback)
+}
 
 async function loadStatement(silent: boolean = false): Promise<void> {
   if (!isOpen.value || !props.participantId || !branchesStore.activeBranchId) {
@@ -92,42 +167,137 @@ async function handleRefreshStatement(): Promise<void> {
   }
 }
 
-async function handleGenerateQuotes(): Promise<void> {
+async function runGenerateReceivables(): Promise<void> {
   const gId = effectiveGroupId.value
   const pId = props.participantId || statement.value?.participant?.id
   const bId = branchesStore.activeBranchId
 
-  if (!gId || !pId || !bId) return
+  if (!gId || !pId || !bId || !canGenerateQuotes.value) return
+
+  const res = await generateParticipantReceivables(bId, gId, pId)
+  const count = res.data?.generated ?? 0
+  const preserved = res.data?.preserved ?? 0
+  const msg =
+    preserved > 0
+      ? `Cronograma actualizado: ${count} ${count === 1 ? 'cuota generada' : 'cuotas generadas'} y ${preserved} con pagos preservadas.`
+      : `Cuotas generadas exitosamente (${count} ${count === 1 ? 'cuota' : 'cuotas'}).`
+
+  feedbackSnackbar.value = { show: true, text: msg, color: 'success' }
+  emit('quotes-generated')
+  emit('message', msg, 'success')
+  await loadStatement(true)
+}
+
+async function executeGenerateQuotes(): Promise<void> {
   if (!canGenerateQuotes.value) return
 
   isGenerating.value = true
   try {
-    const res = await generateParticipantReceivables(bId, gId, pId)
-    const count = res.data?.generated ?? 0
-    feedbackSnackbar.value = {
-      show: true,
-      text: `Cuotas generadas exitosamente (${count} ${count === 1 ? 'cuota' : 'cuotas'}).`,
-      color: 'success'
-    }
-    emit('quotes-generated')
-    emit('message', `Cuotas generadas exitosamente (${count} ${count === 1 ? 'cuota' : 'cuotas'}).`, 'success')
-    // Sincronizar inmediatamente la tabla y los totales
-    await loadStatement(true)
+    await runGenerateReceivables()
   } catch (err: unknown) {
-    const errorObj = err as any
-    const msg =
-      errorObj?.response?.data?.messages?.error ||
-      errorObj?.response?.data?.message ||
-      errorObj?.response?.data?.error ||
-      (err instanceof Error ? err.message : 'Error al generar cuotas del participante.')
-    feedbackSnackbar.value = {
-      show: true,
-      text: msg,
-      color: 'error'
-    }
+    const msg = extractErrorMessage(err, 'Error al generar cuotas del participante.')
+    feedbackSnackbar.value = { show: true, text: msg, color: 'error' }
     emit('message', msg, 'error')
   } finally {
     isGenerating.value = false
+  }
+}
+
+function openRecalculateDialog(): void {
+  const custom = statement.value?.participant?.frequency_base_date
+  recalculateBaseDate.value = custom ? String(custom).substring(0, 10) : ''
+  recalculateDialogOpen.value = true
+}
+
+function handleCalculateClick(): void {
+  if (hasGeneratedInstallments.value) {
+    openRecalculateDialog()
+    return
+  }
+  executeGenerateQuotes()
+}
+
+async function handleConfirmRecalculate(): Promise<void> {
+  const gId = effectiveGroupId.value
+  const pId = props.participantId || statement.value?.participant?.id
+  const bId = branchesStore.activeBranchId
+
+  if (!gId || !pId || !bId || !canGenerateQuotes.value) return
+
+  isGenerating.value = true
+  try {
+    const rawDate = (recalculateBaseDate.value ?? '').trim() || null
+    const groupBaseDate = statement.value?.participant?.group_frequency_base_date
+      ? String(statement.value.participant.group_frequency_base_date).substring(0, 10)
+      : null
+    const currentCustomBaseDate = statement.value?.participant?.frequency_base_date
+      ? String(statement.value.participant.frequency_base_date).substring(0, 10)
+      : null
+
+    if (canEditBaseDate.value) {
+      const targetCustomBaseDate = rawDate && rawDate !== groupBaseDate ? rawDate : null
+      if (targetCustomBaseDate !== currentCustomBaseDate) {
+        await updateParticipant(bId, gId, pId, { frequency_base_date: targetCustomBaseDate })
+      }
+    }
+
+    await runGenerateReceivables()
+    recalculateDialogOpen.value = false
+  } catch (err: unknown) {
+    const msg = extractErrorMessage(err, 'Error al recalcular las cuotas del participante.')
+    feedbackSnackbar.value = { show: true, text: msg, color: 'error' }
+    emit('message', msg, 'error')
+  } finally {
+    isGenerating.value = false
+  }
+}
+
+function openEditDueDateDialog(item: StatementInstallment): void {
+  editingInstallment.value = item
+  editingDueDate.value = item.due_date ? String(item.due_date).substring(0, 10) : ''
+  editDueDateDialogOpen.value = true
+}
+
+async function handleSaveInstallmentDueDate(): Promise<void> {
+  const bId = branchesStore.activeBranchId
+  if (!editingInstallment.value || !bId) return
+
+  const cleaned = (editingDueDate.value ?? '').trim()
+  if (!cleaned) {
+    feedbackSnackbar.value = {
+      show: true,
+      text: 'Debes ingresar una fecha de vencimiento válida.',
+      color: 'error'
+    }
+    return
+  }
+
+  isSavingDueDate.value = true
+  try {
+    const res = await updateAccountReceivable(bId, editingInstallment.value.id, { due_date: cleaned })
+    editDueDateDialogOpen.value = false
+    editingInstallment.value = null
+
+    if (res.data?.affected === false) {
+      feedbackSnackbar.value = {
+        show: true,
+        text: 'No se realizaron cambios porque la cuota ya tenía esa fecha o posee abonos.',
+        color: 'warning'
+      }
+      return
+    }
+
+    const msg = 'Fecha de vencimiento actualizada exitosamente.'
+    feedbackSnackbar.value = { show: true, text: msg, color: 'success' }
+    emit('quotes-generated')
+    emit('message', msg, 'success')
+    await loadStatement(true)
+  } catch (err: unknown) {
+    const msg = extractErrorMessage(err, 'Error al actualizar la fecha de vencimiento.')
+    feedbackSnackbar.value = { show: true, text: msg, color: 'error' }
+    emit('message', msg, 'error')
+  } finally {
+    isSavingDueDate.value = false
   }
 }
 
@@ -137,6 +307,9 @@ watch(() => [isOpen.value, props.participantId], ([open, pid]) => {
   } else {
     statement.value = null
     errorMsg.value = null
+    recalculateDialogOpen.value = false
+    editDueDateDialogOpen.value = false
+    editingInstallment.value = null
   }
 })
 
@@ -337,6 +510,20 @@ const nextPendingDueDate = computed<string>(() => {
             </div>
 
             <div class="d-flex align-center ga-2">
+              <v-btn
+                v-if="canGenerateQuotes"
+                :variant="hasGeneratedInstallments ? 'tonal' : 'flat'"
+                color="primary"
+                size="small"
+                class="text-none font-weight-bold"
+                :prepend-icon="hasGeneratedInstallments ? 'mdi-calculator-variant-outline' : 'mdi-calculator'"
+                :loading="isGenerating"
+                data-testid="statement-calculate-btn"
+                @click="handleCalculateClick"
+              >
+                {{ hasGeneratedInstallments ? 'Recalcular cuotas' : 'Generar cuotas' }}
+              </v-btn>
+
               <v-tooltip
                 text="Recargar cronograma"
                 location="top"
@@ -387,7 +574,8 @@ const nextPendingDueDate = computed<string>(() => {
                   size="small"
                   prepend-icon="mdi-calculator"
                   :loading="isGenerating"
-                  @click="handleGenerateQuotes"
+                  data-testid="statement-empty-calculate-btn"
+                  @click="executeGenerateQuotes"
                 >
                   Generar cuota
                 </v-btn>
@@ -442,6 +630,30 @@ const nextPendingDueDate = computed<string>(() => {
               </v-chip>
             </template>
 
+            <!-- Acciones -->
+            <template v-if="canEditInstallmentDate" #[`item.actions`]="{ item }">
+              <div class="d-flex align-center justify-end">
+                <v-tooltip
+                  v-if="canAdjustInstallment(item)"
+                  text="Ajustar fecha de vencimiento"
+                  location="top"
+                  color="#1E293B"
+                >
+                  <template #activator="{ props: ttProps }">
+                    <v-btn
+                      v-bind="ttProps"
+                      icon="mdi-calendar-edit"
+                      variant="text"
+                      size="small"
+                      color="primary"
+                      data-testid="btn-statement-edit-due-date"
+                      @click="openEditDueDateDialog(item)"
+                    />
+                  </template>
+                </v-tooltip>
+              </div>
+            </template>
+
             <template #bottom></template>
           </v-data-table>
         </div>
@@ -466,5 +678,89 @@ const nextPendingDueDate = computed<string>(() => {
         </div>
       </v-snackbar>
     </v-card>
+
+    <!-- Sub-modal: Recalcular cuotas (con ajuste opcional de fecha base) -->
+    <AppModal
+      v-model="recalculateDialogOpen"
+      title="Recalcular cuotas"
+      subtitle="Actualización del cronograma de pagos pendiente"
+      max-width="480"
+      persistent
+      :loading="isGenerating"
+      submit-text="Recalcular"
+      submit-icon="mdi-calculator-variant-outline"
+      submit-test-id="btn-confirm-recalculate-quotes"
+      form-id="form-recalculate-participant-quotes"
+    >
+      <v-form id="form-recalculate-participant-quotes" @submit.prevent="handleConfirmRecalculate">
+        <v-text-field
+          v-model="recalculateBaseDate"
+          label="Fecha Base de Cobro"
+          type="date"
+          variant="outlined"
+          density="comfortable"
+          clearable
+          :disabled="!canEditBaseDate"
+          :hint="recalculateBaseDateHint"
+          persistent-hint
+          class="mb-4"
+          data-testid="input-recalculate-base-date"
+        />
+
+        <v-alert
+          type="info"
+          variant="tonal"
+          density="compact"
+          rounded="lg"
+          text="Las cuotas ya pagadas o con abonos parciales se conservarán intactas; las pendientes sin abonos se reemplazarán según el ciclo vigente sin duplicarse."
+        />
+      </v-form>
+    </AppModal>
+
+    <!-- Sub-modal: Ajustar fecha de una única cuota -->
+    <AppModal
+      v-model="editDueDateDialogOpen"
+      title="Ajustar fecha de vencimiento"
+      subtitle="Modifica únicamente la fecha de esta cuota sin alterar el resto del ciclo"
+      max-width="440"
+      persistent
+      :loading="isSavingDueDate"
+      submit-text="Actualizar"
+      submit-icon="mdi-check"
+      submit-test-id="btn-save-statement-due-date"
+      form-id="form-statement-edit-due-date"
+    >
+      <v-form id="form-statement-edit-due-date" @submit.prevent="handleSaveInstallmentDueDate">
+        <div v-if="editingInstallment" class="mb-4 pa-3 bg-grey-lighten-4 rounded-lg border">
+          <div class="d-flex justify-space-between align-center mb-1">
+            <span class="text-caption text-medium-emphasis">Cuota:</span>
+            <span class="text-caption font-weight-bold text-high-emphasis">
+              {{ editingInstallment.description }}
+            </span>
+          </div>
+          <div class="d-flex justify-space-between align-center mb-1">
+            <span class="text-caption text-medium-emphasis">Monto:</span>
+            <span class="text-caption font-weight-bold text-high-emphasis">
+              {{ money(editingInstallment.total_amount) }}
+            </span>
+          </div>
+          <div class="d-flex justify-space-between align-center">
+            <span class="text-caption text-medium-emphasis">Vencimiento actual:</span>
+            <span class="text-caption font-mono font-weight-bold text-primary">
+              {{ editingInstallment.due_date ? String(editingInstallment.due_date).substring(0, 10) : '—' }}
+            </span>
+          </div>
+        </div>
+
+        <v-text-field
+          v-model="editingDueDate"
+          label="Nueva Fecha de Vencimiento *"
+          type="date"
+          variant="outlined"
+          density="comfortable"
+          data-testid="input-statement-installment-due-date"
+        />
+      </v-form>
+    </AppModal>
   </v-dialog>
 </template>

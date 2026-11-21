@@ -43,10 +43,42 @@ class Home extends BaseController {
     }
 
     public function update($branchId = null, $id = null): Response {
+        $updatedIds = [];
+
         $this->setCallback('itemAfterValidation', function () use ($branchId): void {
             $this->model->where($this->getDirectRelationCriteria($branchId))
                 ->where('paid_amount', 0)
                 ->where('status', '0');
+        });
+
+        $this->setCallback('itemSuccess', function (int|string $itemId) use (&$updatedIds): void {
+            $updatedIds[] = $itemId;
+        });
+
+        $this->setCallback('after', function () use ($branchId, &$updatedIds): void {
+            if (empty($updatedIds)) {
+                return;
+            }
+
+            $origins = $this->model->db->table('acc_receivable')
+                ->select('origin_type, origin_id')
+                ->where('branch_id', $branchId)
+                ->whereIn('id', $updatedIds)
+                ->groupBy(['origin_type', 'origin_id'])
+                ->get()
+                ->getResultArray();
+
+            $sanGroup  = null;
+            $financing = null;
+            foreach ($origins as $origin) {
+                if ($origin['origin_type'] === '0') {
+                    $sanGroup ??= new SanGroup($this->model->db);
+                    $sanGroup->syncOverdue($branchId, (int) $origin['origin_id']);
+                } elseif ($origin['origin_type'] === '1') {
+                    $financing ??= new Financing($this->model->db);
+                    $financing->syncOverdue($branchId, (int) $origin['origin_id']);
+                }
+            }
         });
 
         return $this->baseUpdate($id);

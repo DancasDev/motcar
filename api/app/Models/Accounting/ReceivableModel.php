@@ -31,8 +31,8 @@ class ReceivableModel extends BaseModel {
         'origin_id'             => 'required|is_natural_no_zero',
         'total_amount'          => 'required|decimal|greater_than[0]',
         'paid_amount'           => 'permit_empty|decimal',
-        'issue_date'            => 'required|valid_date',
-        'due_date'              => 'required|valid_date',
+        'issue_date'            => 'required|valid_date[Y-m-d]',
+        'due_date'              => 'required|valid_date[Y-m-d]',
         'status'                => 'permit_empty|in_list[0,1,2,3]',
         'is_disabled'           => 'permit_empty|in_list[0,1]',
     ];

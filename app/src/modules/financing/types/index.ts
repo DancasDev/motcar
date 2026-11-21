@@ -187,6 +187,7 @@ export interface GenerateReceivablesSummary {
   participants?: number
   installments?: number
   generated?: number
+  preserved?: number
 }
 
 // ---------------------------------------------------------------------
@@ -377,6 +378,8 @@ export interface ParticipantStatement {
     is_awarded: boolean
     awarded_at: string | null
     benefit_metadata: Record<string, any> | null
+    frequency_base_date?: string | null
+    group_frequency_base_date?: string | null
     installment_amount: number
     installment_count: number
   }

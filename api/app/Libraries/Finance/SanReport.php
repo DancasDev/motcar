@@ -834,8 +834,8 @@ class SanReport {
      */
     public function getParticipantStatement(int $branchId, int $participantId): ?array {
         $p = $this->db->table('fnc_san_participant as sp')
-            ->select("sp.id, sp.san_group_id, sp.client_id, sp.referrer_id, sp.position, sp.installment_amount, sp.installment_count, sp.status, sp.is_overdue, sp.awarded_at, sp.benefit_metadata, " .
-                     "g.name as group_name, g.installment_amount as group_installment_amount, g.installment_count as group_installment_count, " .
+            ->select("sp.id, sp.san_group_id, sp.client_id, sp.referrer_id, sp.position, sp.frequency_base_date, sp.installment_amount, sp.installment_count, sp.status, sp.is_overdue, sp.awarded_at, sp.benefit_metadata, " .
+                     "g.name as group_name, g.frequency_base_date as group_frequency_base_date, g.installment_amount as group_installment_amount, g.installment_count as group_installment_count, " .
                      "c.first_name as client_first_name, c.last_name as client_last_name, c.identification_type as client_id_type, c.identification_value as client_id_val, c.phone_primary as client_phone, " .
                      "ref.first_name as ref_first_name, ref.last_name as ref_last_name, ref.phone_primary as ref_phone")
             ->join('fnc_san_group as g', 'sp.san_group_id = g.id', 'inner')
@@ -965,17 +965,19 @@ class SanReport {
 
         return [
             'participant' => [
-                'id'                 => (int) $p['id'],
-                'group_id'           => (int) $p['san_group_id'],
-                'group_name'         => $p['group_name'],
-                'position'           => (int) $p['position'],
-                'status'             => $p['status'],
-                'is_overdue'         => ($overdueCount > 0 || $p['is_overdue'] === '1'),
-                'is_awarded'         => !empty($p['awarded_at']),
-                'awarded_at'         => $p['awarded_at'],
-                'benefit_metadata'   => $benefitMeta,
-                'installment_amount' => $instAmount,
-                'installment_count'  => $instCount,
+                'id'                        => (int) $p['id'],
+                'group_id'                  => (int) $p['san_group_id'],
+                'group_name'                => $p['group_name'],
+                'position'                  => (int) $p['position'],
+                'status'                    => $p['status'],
+                'is_overdue'                => ($overdueCount > 0 || $p['is_overdue'] === '1'),
+                'is_awarded'                => !empty($p['awarded_at']),
+                'awarded_at'                => $p['awarded_at'],
+                'benefit_metadata'          => $benefitMeta,
+                'frequency_base_date'       => $p['frequency_base_date'],
+                'group_frequency_base_date' => $p['group_frequency_base_date'],
+                'installment_amount'        => $instAmount,
+                'installment_count'         => $instCount,
             ],
             'client' => [
                 'id'                   => (int) $p['client_id'],
