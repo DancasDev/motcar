@@ -17,7 +17,7 @@ use App\Models\Finance\ContractTypeModel;
  * - Crear: valida campos, inyecta branch_id y san_group_id, valida unicidad de position y capacidad del grupo.
  * - Actualizar: revalida position, capacidad si se reactivan cupos, y pertenencia a sucursal y grupo.
  * - Leer: registros planos mediante SanParticipantSchema filtrados por branch_id y san_group_id.
- * - Eliminar: soft-delete o borrado físico con scoping, baja en cascada de cuentas por cobrar asociadas (`acc_receivable`, `origin_type = '0'`) y sincronización atómica de participant_count.
+ * - Eliminar: soft-delete o borrado físico con scoping, liberación de `position` en soft-delete, baja en cascada de cuentas por cobrar asociadas (`acc_receivable`, `origin_type = '0'`) y sincronización atómica de participant_count.
  */
 class Home extends BaseController {
     use CrudTraits;
@@ -256,6 +256,12 @@ class Home extends BaseController {
                     ->whereIn('origin_id', $deletedIds)
                     ->where('deleted_at IS NULL')
                     ->update(['deleted_at' => $actionConfig['timestamp']]);
+
+                $this->model->db->table('fnc_san_participant')
+                    ->where('branch_id', $branchId)
+                    ->where('san_group_id', $groupId)
+                    ->whereIn('id', $deletedIds)
+                    ->update(['position' => null]);
             }
 
             $this->syncParticipantCount((int) $groupId);
